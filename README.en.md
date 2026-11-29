@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) · English
 
-Give your DeepSeek Harness conversations Naiwa’s playful voice. The plugin includes tools for writing, art direction, and speech rhythm, plus a [desktop pet](#desktop-pet) you can chat with. The Web panel lets you choose a persona, switch the interface language, and control the theme and end-of-turn sounds.
+Naiwa-ism brings a [desktop pet](#desktop-pet) and [storytelling tools](#usage) to DeepSeek Harness. Click the pet to chat, share images, or check project progress. Use the tools to write stories in Naiwa’s playful voice, create art prompts, or shape the rhythm of dialogue. The Web panel lets you choose a persona, switch the interface language, and control the theme and end-of-turn sounds.
 
 <img src="./assets/naiwa.png" alt="Three poses of Naiwa, from holding its belly to throwing its head back in laughter" width="720">
 
