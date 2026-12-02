@@ -432,7 +432,9 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
     remove: name => backgroundChanges.push(name),
   }
   const played = []
-  let bundle, component, dispose, celebrate, nextReply
+  let bundle, component, dispose, celebrate, nextReply, demoProps
+  const deliveries = []
+  let issued = 0, acceptRelay = true
   const questions = []
   let longPress
   const react = {
@@ -460,13 +462,21 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
   runInContext(read('client.js'), context)
   function install() {
     const harness = fakeClientCtx()
+    harness.ctx.get = name => name === 'sessions' ? {binding(id) { return {session:{
+      beginSubmission:() => ({requestId:'relay-' + ++issued, abandon() {}}),
+      async prompt(content, mode, _, requestId) {
+        deliveries.push({id, text:content[0].text, mode, requestId})
+        return acceptRelay ? {ok:true,value:{accepted:true}} : {ok:false,error:{message:'offline'}}
+      },
+    }} }} : undefined
     harness.ctx.effect = (fn, name) => { const undo = fn(); if (name === 'naiwa-ism:pet') dispose = undo }
     bundle.factory(() => react).apply(harness.ctx)
     harness.slots.declare()
     component = harness.slots.registrations[0].component
+    demoProps = harness.slots.registrations[0].options.inject('demo')
   }
   function select(mode) {
-    const rendered = component({ t: key => key, sessionId: 'demo', watchEnd: (_, done) => { celebrate = done }, ask: async (mode, question, image) => {
+    const rendered = component({ t: key => key, sessionId: 'demo', relay:demoProps.relay, watchEnd: (_, done) => { celebrate = done }, ask: async (mode, question, image) => {
       questions.push(image ? {mode, question, image} : {mode, question})
       if (nextReply) return nextReply
       return {ok: true, text: '**已完成**\n- 修复 `finalize`\n- 发布 **1.0.4**'}
@@ -626,6 +636,67 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
   finish({ok:true,text:'上一会话的回复'})
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(pet.hasAttribute('data-celebrating'),false)
+  // Stay in the pet's single chat for progress, discussion, steering and the host receipt.
+  picker.value = 'demo'
+  picker.onchange()
+  assert.equal(header.children.some(el => el.tag === 'select'), false)
+  const prepared = []
+  context.fetch = async (_, init) => {
+    const body = JSON.parse(init.body)
+    assert.equal(body.sessionId,'demo')
+    if (body.mode === 'relay-prepare') {
+      prepared.push(body.requestId)
+      return Response.json({kind:'success'})
+    }
+    assert.equal(body.mode,'relay-receipt')
+    assert.equal(body.autoInterrupt,true)
+    assert.equal(prepared.at(-1),body.requestId)
+    return Response.json({kind:'success',seq:82,text:'主会话已接收我转达的指令。\n\n' + deliveries.at(-1).text})
+  }
+  const say = text => {
+    input.value = text
+    input.oninput()
+    form.onsubmit({preventDefault() {}})
+  }
+  const settled = () => new Promise(resolve => setImmediate(resolve))
+  nextReply = {ok:true,text:'先核对日志，再决定是否重启。'}
+  say('你觉得要不要告诉主会话先查日志？')
+  await settled()
+  assert.equal(deliveries.length,0)
+  actions.firstChild.onclick()
+  await settled()
+  assert.equal(deliveries.length,0)
+  say('奶蛙，把刚才的建议转达给主会话')
+  await settled()
+  assert.deepEqual(deliveries[0],{id:'demo',text:nextReply.text,mode:'steer',requestId:'relay-1'})
+  assert.deepEqual(prepared,['relay-1'])
+  assert.equal(log.lastChild.children.some(el => el.textContent === '让奶蛙转达'),false)
+  assert.equal(log.lastChild.firstChild.textContent,'奶蛙')
+  acceptRelay = false
+  say('奶蛙，告诉主会话：先检查 Windows 桌面端。')
+  await settled()
+  assert.match(input.value,/先检查 Windows/)
+  assert.equal(log.lastChild.firstChild.textContent,'提示')
+  acceptRelay = true
+  say(input.value)
+  form.onsubmit({preventDefault() {}})
+  await settled()
+  assert.deepEqual(deliveries.slice(1),Array(2).fill({id:'demo',text:'先检查 Windows 桌面端。',mode:'steer',requestId:'relay-2'}))
+  say('把刚才的分析总结成一句发给主会话')
+  await settled()
+  assert.equal(questions.at(-1).mode,'relay-draft')
+  assert.equal(deliveries.at(-1).text,nextReply.text)
+  input.value = '保留这条草稿'
+  input.oninput()
+  const earlier = log.children.find(item => item.children?.some(child => child.textContent === '让奶蛙转达'))
+  earlier.children.find(child => child.textContent === '让奶蛙转达').onclick()
+  await settled()
+  assert.match(deliveries.at(-1).text,/finalize/)
+  assert.equal(input.value,'保留这条草稿')
+  say('Tell the main chat to check the desktop app first.')
+  await settled()
+  assert.equal(deliveries.at(-1).text,'check the desktop app first.')
+  jump.onanimationend({animationName:'naiwa-jump-arc'})
   pet.onclick({ detail: 0 })
   select('cycle')
   assert.equal(pet.firstChild.clock.onfinish, null)

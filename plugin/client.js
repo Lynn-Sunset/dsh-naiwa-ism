@@ -734,6 +734,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
           }
           if (meta.evidence?.length) item.append(evidenceView(meta.evidence, chatSession))
           item.append(copyButton(text, '复制消息'))
+          if (text && !meta.steered) item.append(button('让奶蛙转达', () => { void submit('relay', text) }))
           return item
         }
 
@@ -862,7 +863,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             const known = new Set(t.lines.map(line => line[2]?.seq))
             const lines = page.turns.filter(turn => !known.has(turn.seq)).flatMap(turn => [
               ['你', turn.question, {seq:turn.seq, imageName:turn.imageName}],
-              ['奶蛙', turn.reply, {seq:turn.seq, evidence:turn.evidence}],
+              ['奶蛙', turn.reply, {seq:turn.seq, evidence:turn.evidence, steered:turn.steered}],
             ])
             t.lines.unshift(...lines)
             t.before = page.before
@@ -877,7 +878,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             }
           }
         }
-        const stageLabels = {reading:'正在读会话记录…', thinking:'奶蛙正在想…',
+        const stageLabels = {reading:'正在读会话记录…', thinking:'奶蛙正在想…', steering:'正在向主会话转达…',
           web_search:'正在搜索网页…', web_fetch:'正在阅读网页…', writing:'正在回复…'}
         let pendingText, pendingLabel, pendingSteps
         renderPending = (t, showEvidence = false) => {
@@ -933,7 +934,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             log.append(older)
           }
           if (!t?.lines.length) log.append(el('p', t?.loading ? ui('正在读取聊天记录…') :
-            chatRoutes.size ? ui('今天想跟我聊点什么？也可以让我看看项目进度。') : ui('先打开一个 Harness 会话，我就能陪你聊了。')))
+            chatRoutes.size ? ui('今天想跟我聊点什么？可以问我进度，也可以说「告诉主会话：先查日志」。') : ui('先打开一个 Harness 会话，我就能陪你聊了。')))
           for (const line of t?.lines ?? []) log.append(message(...line))
           if (t?.pending) {
             pendingLabel = el('small')
@@ -951,19 +952,27 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         }
         picker.onchange = () => { chatSession = picker.value; renderChat() }
         input.oninput = () => { if (chatSession) thread(chatSession).draft = input.value }
-        async function submit(mode) {
+        async function submit(mode, selectedReply) {
           const route = chatRoutes.get(chatSession)
           if (!route) return
           const t = thread(chatSession)
-          const question = mode === 'progress' ? ui('看看这个项目目前做到了哪里？') : input.value.trim()
+          const question = mode === 'progress' ? ui('看看这个项目目前做到了哪里？') :
+            mode === 'relay' ? ui('把这条回复转达给主会话。') : input.value.trim()
           const file = mode === 'chat' ? t.image : undefined
           const reference = mode === 'chat' ? t.reference : undefined
           if ((!question && !file && !reference) || t.pending || (t.loading && !t.loaded)) return
+          const steering = mode === 'relay' ? {text:selectedReply} :
+            mode === 'chat' ? relayInstruction(question, t.lines) : undefined
+          if (steering && (file || reference || (!steering.text && !steering.compose))) {
+            t.lines.push(['提示', file || reference ? '插话只转达文字。请先移除图片。' : '还没有可转达的内容。告诉我你想让主会话做什么吧。'])
+            renderChat()
+            return
+          }
           if (mode === 'chat') t.draft = ''
           const meta = reference ? {imageName:reference.name, seq:reference.seq} : {}
           t.lines.push(['你', question, meta])
           t.pending = true
-          t.stage = 'reading'
+          t.stage = steering && !steering.compose ? 'steering' : 'reading'
           t.partial = ''
           t.evidence = undefined
           renderChat()
@@ -982,27 +991,43 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
               Object.assign(meta, {preview:url, imageName:file.name})
               renderChat?.()
             }
-            result = await route.ask(mode, question, image, event => {
-              if (event.type === 'status') { t.stage = event.stage; t.partial = '' }
-              if (event.type === 'delta') { t.stage = 'writing'; t.partial += event.text }
-              if (event.type === 'evidence') t.evidence = event.evidence
-              renderPending?.(t, event.type === 'evidence')
-            }, reference?.seq)
+            if (steering) {
+              const key = JSON.stringify([question, selectedReply])
+              if (t.relayAttempt?.key !== key) t.relayAttempt = {key, text:steering.text}
+              if (!t.relayAttempt.text) {
+                result = await route.ask('relay-draft', question)
+                if (result.ok) t.relayAttempt.text = result.text
+              }
+              if (t.relayAttempt.text) {
+                t.stage = 'steering'
+                renderPending?.(t)
+                result = {ok:true, ...await route.relay(question, t.relayAttempt)}
+                t.relayAttempt = undefined
+              }
+            } else {
+              result = await route.ask(mode, question, image, event => {
+                if (event.type === 'status') { t.stage = event.stage; t.partial = '' }
+                if (event.type === 'delta') { t.stage = 'writing'; t.partial += event.text }
+                if (event.type === 'evidence') t.evidence = event.evidence
+                renderPending?.(t, event.type === 'evidence')
+              }, reference?.seq)
+            }
             if (result.ok) {
               if (file || reference) t.image = t.reference = undefined
               if (result.seq) { meta.seq = result.seq; delete meta.preview }
             }
-            t.lines.push([result.ok ? '奶蛙' : '提示', result.text, {seq:result.seq, evidence:result.evidence ?? t.evidence}])
+            t.lines.push([result.ok ? '奶蛙' : '提示', result.text, {seq:result.seq, evidence:result.evidence ?? t.evidence, steered:!!steering}])
             if (!result.ok && mode === 'chat' && !t.draft) t.draft = question
-          } catch {
-            t.lines.push(['提示', '发送中断，请重试。', {evidence:t.evidence}])
+          } catch (error) {
+            const notice = steering ? [ui('主会话未确认接收，可以重试。'), error?.message].filter(Boolean).join(' ') : '发送中断，请重试。'
+            t.lines.push(['提示', notice, {evidence:t.evidence}])
             if (mode === 'chat' && !t.draft) t.draft = question
           } finally {
             t.pending = false
             t.partial = t.evidence = undefined
             renderChat?.()
           }
-          if (result?.ok && chatRoutes.get(chatSession) === route) celebrateTurn()
+          if (!steering && result?.ok && chatRoutes.get(chatSession) === route) celebrateTurn()
         }
         form.onsubmit = event => { event.preventDefault(); void submit('chat') }
         progress.onclick = () => { void submit('progress') }
@@ -1199,7 +1224,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         "添加图片": "Add image",
         "移除图片": "Remove image",
         "选择项目会话": "Select a session",
-        "今天想跟我聊点什么？也可以让我看看项目进度。": "What would you like to talk about? You can also ask me about project progress.",
+        "今天想跟我聊点什么？可以问我进度，也可以说「告诉主会话：先查日志」。": "Ask me how the task is going, or say “Tell the main chat to check the logs first.”",
         "先打开一个 Harness 会话，我就能陪你聊了。": "Open a Harness session to start chatting.",
         "奶蛙正在想…": "Naiwa is thinking…",
         "正在读会话记录…": "Reading the session log…",
@@ -1218,6 +1243,15 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         "已中断": "Interrupted",
         "未确认结果": "Unconfirmed",
         "复制消息": "Copy message",
+        "让奶蛙转达": "Ask Naiwa to relay",
+        "把这条回复转达给主会话。": "Pass this reply to the main chat.",
+        "正在向主会话转达…": "Passing your instruction to the main chat…",
+        "主会话已接收我转达的指令。": "The main chat received this instruction.",
+        "本次转达的回执未能保存。": "This delivery receipt could not be saved.",
+        "主会话未确认接收，可以重试。": "Delivery to the main chat was not confirmed. You can retry.",
+        "请重新打开所选会话。": "Reopen the selected session.",
+        "插话只转达文字。请先移除图片。": "Steering sends text. Remove the image first.",
+        "还没有可转达的内容。告诉我你想让主会话做什么吧。": "There is nothing to relay yet. What should I tell the main chat?",
         "复制代码": "Copy code",
         "已复制": "Copied",
         "复制失败，请选择文字复制": "Copy failed. Select the text to copy",
@@ -1283,7 +1317,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         React.useEffect(() => {
           const id = props.sessionId
           if (!id) return
-          const route = chatRoutes.get(id) ?? { ask: props.ask, history:props.history, count: 0 }
+          const route = chatRoutes.get(id) ?? { ask: props.ask, history:props.history, relay:props.relay, count: 0 }
           route.count++
           chatRoutes.set(id, route)
           renderChat?.()
@@ -1535,16 +1569,16 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         return 'api/naiwa-ism/pet-chat?sessionId=' + encodeURIComponent(sessionId) + '&seq=' + seq
       }
 
-      function petResponse(body, streaming) {
+      function petResponse(body, streaming, signal) {
         return globalThis.fetch('api/naiwa-ism/pet-chat', {
-          method:'POST', credentials:'same-origin',
+          method:'POST', credentials:'same-origin', signal,
           headers:{'Content-Type':'application/json', Accept:streaming ? 'application/x-ndjson' : 'application/json'},
           body:JSON.stringify(body),
         })
       }
 
-      async function petRequest(body) {
-        const response = await petResponse(body, false)
+      async function petRequest(body, signal) {
+        const response = await petResponse(body, false, signal)
         if (!response.ok) throw new Error('Request failed')
         return response.json()
       }
@@ -1583,6 +1617,56 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             ...(receive && {seq:result.seq, evidence:result.evidence})}
         } catch (_) { /* The route can be unavailable during host reload. */ }
         return { ok: false, text: '桌宠独立聊天接口不可用，请重启 DeepSeek Harness 并刷新页面。' }
+      }
+
+      // Only an instruction in the user's own composer (or the reply's relay button) can send a prompt.
+      function relayInstruction(question, lines) {
+        const input = question.replace(/^(?:奶蛙|naiwa)[，,：:\s]+/i, '').trim()
+          .replace(/^(?:(?:请|麻烦)(?:你)?|你)?(?:帮我|替我)?(?:去)?/u, '').replace(/^please\s+/i, '')
+        const previous = /^把(?:你)?(?:刚才|上面|刚刚|前面|上一条|这条|这个|这段)?(?:的|说的|提的)?(?:建议|回复|分析|总结|结论|话)(?:原样)?(?:转达给?|转告给?|转发给?|转给|发给|同步给|告诉)(?:当前)?(?:主会话|主对话|它)[吧。！!\s]*$/u
+        const previousEn = /^(?:send|relay|pass(?: on)?|forward)\s+(?:that|this|your (?:last |previous )?(?:suggestion|advice|reply|summary))\s+to\s+(?:the (?:main (?:chat|session)|agent)|it)[.!\s]*$/i
+        if (previous.test(input) || previousEn.test(input)) {
+          return {text:lines.findLast(([who,, meta]) => who === '奶蛙' && !meta?.steered)?.[1]}
+        }
+        const direct = /^(?:(?:告诉|转告|提醒|通知|让|叫)(?:一下)?(?:当前的?)?(?:主会话|主对话|主线程|主助手|它)|(?:向|给|跟|对|和)(?:当前)?(?:主会话|主对话|它)(?:插(?:个|句)?话|说(?:一声|一下)?|转达)|插(?:个|句)?话(?=[:：，,\s]))/u
+        const directEn = /^(?:tell|ask|remind|instruct)\s+(?:the main (?:chat|session|agent)|it)\b/i
+        const match = direct.exec(input) ?? directEn.exec(input)
+        if (match) {
+          if (/^(?:让|叫)它|^ask it\b/i.test(input) && !lines.findLast(([who]) => who === '奶蛙')?.[2]?.evidence) return
+          const rest = input.slice(match[0].length)
+          if (/^(?:了吗|了没|是什么意思|之前|的时候|的方法|的意思|吗[？?]?\s*$)/u.test(rest)) return
+          const text = rest.replace(/^[\s，,:：]+/, '').replace(/^to\s+/i, '').trim()
+          if (/(?:刚才|刚刚)(?:说|提|的建议|的分析)|你(?:说|提|建议)的|第[一二三四五六七八九十\d]+(?:条建议|点建议)|your (?:suggestion|advice)|you (?:just )?(?:said|suggested)/i.test(text)) return {compose:true}
+          return {text}
+        }
+        // An explicit request to summarize or extract material before relaying needs the pet's context.
+        if (/^(?:把|将|总结|整理|归纳|提炼)[^？?。！!\n]*(?:告诉|转告|转达给?|转给|发给|同步给|提醒)(?:当前)?(?:主会话|主对话|它)[吧。！!\s]*$/u.test(input) &&
+            !/(?:别|不要|不用|不必|要不要|是否|能否|考虑|如果|假如|先不|勿|暂不)[^，,。]*?(?:告诉|转告|转达|转给|发给|同步给|提醒)/u.test(input)) return {compose:true}
+        if (/^(?:summari[sz]e|condense|rephrase)\b.+\band (?:send|relay|pass|forward) (?:it|that|the result) to the main (?:chat|session)[.!\s]*$/i.test(input)) return {compose:true}
+      }
+
+      async function relayToSession(ctx, sessionId, question, attempt) {
+        const session = ctx.get?.('sessions')?.binding(sessionId)?.session
+        if (!session) throw new Error(ui('请重新打开所选会话。'))
+        if (!attempt.handle) attempt.handle = session.beginSubmission({text:attempt.text, mode:'steer', attachments:[]})
+        const {requestId} = attempt.handle
+        // Bind the risk check to this submission before the host admits it.
+        try {
+          await petRequest({sessionId, mode:'relay-prepare', requestId}, globalThis.AbortSignal?.timeout?.(1500))
+        }
+        catch { /* A missing preflight still permits ordinary steering. */ }
+        try {
+          const result = await session.prompt([{type:'text', text:attempt.text}], 'steer', undefined, requestId)
+          if (!result.ok || !result.value?.accepted) throw new Error(result.error?.message ?? '')
+        } catch (error) {
+          attempt.handle.abandon()
+          throw error
+        }
+        try {
+          const receipt = await petRequest({sessionId, mode:'relay-receipt', question, requestId, autoInterrupt:true, language:english() ? 'en' : 'zh'})
+          if (receipt.kind === 'success') return receipt
+        } catch { /* The main session already accepted this input. */ }
+        return {text:ui('主会话已接收我转达的指令。') + '\n\n' + attempt.text + '\n\n' + ui('本次转达的回执未能保存。')}
       }
 
       function makeSend(ctx, sessionId) {
@@ -1644,6 +1728,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             inject: function (sessionId) {
               return {
                 sessionId: sessionId,
+                relay: (question, attempt) => relayToSession(ctx, sessionId, question, attempt),
                 send: makeSend(ctx, sessionId),
                 ask: (...args) => askPet(sessionId, ...args),
                 history: before => petRequest({sessionId, mode:'history', before}),

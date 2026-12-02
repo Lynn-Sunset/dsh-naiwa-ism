@@ -81,6 +81,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => ctx.commands.register(buildNaiwaCommand(control)), 'naiwa-ism:command')
   ctx.inject(['connection', 'sessionController'], scope => {
-    scope.effect(() => scope.connection.fetch.register(petChatRoute(scope)), 'naiwa-ism:pet-chat')
+    const route = petChatRoute(scope)
+    scope.effect(() => scope.connection.fetch.register(route), 'naiwa-ism:pet-chat')
   })
 }

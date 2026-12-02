@@ -253,6 +253,43 @@ test('进度配对并行调用，保留末尾错误，按事件号读取完整�
   assert.equal((await api.post({mode:'log',seq:12})).status,404)
 })
 
+test('转达回执取自本会话的入箱消息，重试只存一轮，刷新后可见', async t => {
+  const file = temporaryMemory(t)
+  const admitted = {source:{kind:'user',rpcId:'r1'}, content:[{type:'text',text:'检查桌面端再改代码'}]}
+  const events = [{type:'agent/inbox/spliced',data:{inserted:[admitted]}}]
+  const api = petApi({}, file, events)
+  const request = {mode:'relay-receipt',question:'告诉主会话：检查桌面端再改代码',requestId:'r1',language:'zh'}
+  const receipt = await api.json(request)
+  assert.equal(receipt.kind,'success')
+  assert.match(receipt.text,/检查桌面端再改代码/)
+  events.push({type:'user/message',data:admitted})
+  assert.equal((await api.json(request)).seq,receipt.seq)
+  const restored = petApi({}, file)
+  const {turns} = await restored.json({mode:'history'})
+  assert.deepEqual(turns,[{seq:receipt.seq,question:request.question,reply:receipt.text,steered:true}])
+  assert.equal((await restored.post({...request,sessionId:'other'})).status,404)
+  assert.equal((await restored.post({...request,requestId:'unknown'})).status,404)
+})
+
+test('按上下文整理插话时读取桌宠讨论和进度，草稿及澄清都不会当作已发送保存', async t => {
+  let response = '先复现，再修复。', last
+  const api = petApi({llm:{async *stream(request) {
+    last = request
+    yield {type:'text-delta',text:response}
+    yield {type:'finish',reason:{kind:'stop'}}
+  }}}, temporaryMemory(t), [{type:'assistant/message',data:{message:{content:[{type:'text',text:'已开始检查窗口。'}]}}}])
+  await api.json({mode:'progress',question:'有何建议？'})
+  const turn = {mode:'relay-draft',question:'把刚才的分析总结成一句发给主会话'}
+  response = '{"instruction":"先复现桌面窗口问题。"}'
+  assert.deepEqual(await api.json(turn),{kind:'success',text:'先复现桌面窗口问题。'})
+  assert.match(JSON.stringify(last.messages),/先复现，再修复/)
+  assert.match(JSON.stringify(last.messages),/已开始检查窗口/)
+  assert.equal(last.tools,undefined)
+  response = '{"clarification":"你要转达哪一条建议？"}'
+  assert.deepEqual(await api.json(turn),{kind:'error',text:'你要转达哪一条建议？'})
+  assert.equal((await api.json({mode:'history'})).turns.length,1)
+})
+
 test('旧库分页、重启后预览与引用原图、跨会话隔离，图片只接收一次', async t => {
   const file = temporaryMemory(t)
   const legacy = new DatabaseSync(file)
