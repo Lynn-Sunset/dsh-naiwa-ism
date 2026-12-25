@@ -290,6 +290,87 @@ test('按上下文整理插话时读取桌宠讨论和进度，草稿及澄清�
   assert.equal((await api.json({mode:'history'})).turns.length,1)
 })
 
+test('截断标记可跨重启，续答仅限原会话的指定片段，支持再次截断和失败重试', async t => {
+  const file = temporaryMemory(t)
+  let finish = 'max-tokens', response = '第一段还没有', last, calls = 0
+  const ctx = {llm:{async *stream({messages}) {
+    calls++
+    last = messages.at(-1).content[0].text
+    yield {type:'text-delta', text:response}
+    yield {type:'finish',reason:{kind:finish}}
+  }}}
+  let api = petApi(ctx,file)
+  const first = await api.json({mode:'progress',question:'原问题：任务完成了吗？'})
+  assert.equal(first.kind,'partial')
+  assert.equal(first.text,response)
+  api = petApi(ctx,file)
+  const [saved] = (await api.json({mode:'history'})).turns
+  assert.equal(saved.truncated,true)
+  assert.equal(saved.continued,false)
+  assert.equal(saved.reply,response)
+  const more = {mode:'continue',question:'继续回答',seq:first.seq}
+  assert.equal((await api.json({...more,sessionId:'b'})).kind,'error')
+  assert.equal((await api.post({...more,seq:0})).status,400)
+  assert.equal(calls,1)
+  finish = 'stop'
+  response = '普通闲聊'
+  const other = await api.json({mode:'chat',question:'换个话题'})
+  assert.equal((await api.json({...more,seq:other.seq})).kind,'error')
+  finish = 'error'
+  assert.equal((await api.json(more)).kind,'error')
+  assert.equal((await api.json({mode:'history'})).turns[0].continued,false)
+  finish = 'max-tokens'
+  response = '结束，第二段也'
+  const second = await api.json(more)
+  assert.match(last,/原问题：任务完成了吗？/)
+  assert.match(last,/第一段还没有/)
+  assert.doesNotMatch(last,/普通闲聊/)
+  assert.equal(second.kind,'partial')
+  assert.equal((await api.json(more)).kind,'error')
+  finish = 'stop'
+  response = '结束了。'
+  const third = await api.json({...more,seq:second.seq})
+  assert.equal(third.kind,'success')
+  assert.match(last,/原问题：任务完成了吗？/)
+  assert.match(last,/结束，第二段也/)
+  api = petApi(ctx,file)
+  const {turns} = await api.json({mode:'history'})
+  assert.deepEqual(turns.map(r => [r.reply, r.truncated, r.continued]),[
+    [first.text,true,true], [other.text,undefined,undefined], [second.text,true,true], [third.text,undefined,undefined],
+  ])
+})
+
+test('续答只引用原问题的图片，不会误用后来发送的图片', async t => {
+  let last, finish = 'max-tokens'
+  const attachments = {async admitPromptContent([image]) {
+    return [{type:'image',attachment:{attachmentId:image.name,name:image.name,mediaType:image.mediaType}}]
+  }}
+  const api = petApi({get:key => key === 'attachments' ? attachments : undefined, llm:{async *stream({messages}) {
+    last = messages.at(-1).content
+    yield {type:'text-delta',text:'说明'}
+    yield {type:'finish',reason:{kind:finish}}
+  }}}, temporaryMemory(t))
+  const send = name => api.json({mode:'chat',question:'看图',image:{name,mediaType:'image/png',data:'aQ=='}})
+  const first = await send('old.png')
+  const followup = await api.json({mode:'chat',question:'这张图右边呢？'})
+  finish = 'stop'
+  await send('new.png')
+  for (const {seq} of [first,followup]) {
+    assert.equal((await api.json({mode:'continue',seq,question:'继续回答'})).kind,'success')
+    assert.equal(last.at(-1).attachment.attachmentId,'old.png')
+  }
+})
+
+test('即使截断的转达草稿是合法 JSON，也不当成可以提交的指令', async t => {
+  const api = petApi({llm:{async *stream() {
+    yield {type:'text-delta',text:'{"instruction":"先重启"}'}
+    yield {type:'finish',reason:{kind:'max-tokens'}}
+  }}},temporaryMemory(t))
+  const result = await api.json({mode:'relay-draft',question:'把讨论总结成一句发给主会话'})
+  assert.equal(result.kind,'error')
+  assert.equal((await api.json({mode:'history'})).turns.length,0)
+})
+
 test('旧库分页、重启后预览与引用原图、跨会话隔离，图片只接收一次', async t => {
   const file = temporaryMemory(t)
   const legacy = new DatabaseSync(file)

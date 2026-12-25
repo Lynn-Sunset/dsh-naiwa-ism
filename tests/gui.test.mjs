@@ -15,6 +15,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildNaiwaCommand } from '../plugin/lib/control.js'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const PLUGIN = join(ROOT, 'plugin')
@@ -403,7 +404,7 @@ test('G8 locale 字典 zh/en 键集一致，NS 为 naiwa-ism', () => {
     assert.ok(zhKeys.includes(key), `dictionary missing ${key}`)
   }
 })
-test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭和卸载时清理', async () => {
+function petPage() {
   const settings = new Map()
   const node = () => ({
     children: [],
@@ -432,10 +433,7 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
     remove: name => backgroundChanges.push(name),
   }
   const played = []
-  let bundle, component, dispose, celebrate, nextReply, demoProps
-  const deliveries = []
-  let issued = 0, acceptRelay = true
-  const questions = []
+  let bundle
   let longPress
   const react = {
     ...fakeReact,
@@ -444,7 +442,7 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
     useState: initial => [initial === false ? true : typeof initial === 'function' ? initial() : initial, () => {}],
   }
   const context = createContext({
-    document: doc, innerWidth: 1000, innerHeight: 800,
+    document: doc, innerWidth: 1000, innerHeight: 800, TextDecoder,
     getComputedStyle: () => ({transform:'matrix(-1, 0, 0, 1, 0, 0)'}),
     setTimeout(fn) { longPress = fn; return 1 },
     clearTimeout() { longPress = undefined },
@@ -460,6 +458,233 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
     window: { __ModuleLoader__: { load: spec => { bundle = spec } } },
   })
   runInContext(read('client.js'), context)
+  return {context, doc, settings, played, backgroundChanges, bundle, react, getLongPress:() => longPress}
+}
+
+const settled = () => new Promise(resolve => setImmediate(resolve))
+
+test('同步读取宿主的四项设置、更新高亮和缓存，兼容旧版状态文本，拒绝损坏的结果', async () => {
+  const {bundle, settings, react} = petPage()
+  const key = 'naiwa-ism:state'
+  settings.set(key, JSON.stringify({strength:'naiwa', spell:'stale'}))
+  const hooks = []
+  let index
+  react.useState = initial => {
+    const i = index++
+    if (!(i in hooks)) hooks[i] = typeof initial === 'function' ? initial() : initial
+    return [hooks[i], value => { hooks[i] = value }]
+  }
+  react.useEffect = () => {}
+  const harness = fakeClientCtx()
+  const control = {state:{strength:'off', resident:false, language:'en', spell:'试试；持久化=测试\n下一行'}}
+  const command = buildNaiwaCommand(control)
+  let legacy = false
+  const sent = []
+  harness.ctx.remote.commands.execute = async (_, line) => {
+    sent.push(line)
+    return {ok:true, value:{result:command.handler({rawInput:legacy ? 'status' : line.slice('/naiwa '.length)})}}
+  }
+  bundle.factory(() => react).apply(harness.ctx)
+  harness.slots.declare()
+  const {component, options} = harness.slots.registrations[0]
+  const render = () => {
+    index = 0
+    return component({...options.inject('demo'), t:key => key})
+  }
+  const row = name => render().children[1].children.find(child => child?.props.key === name)
+  const selected = () => row('strength').children.find(child => child.props.active)?.props.key
+  const sync = async () => { row('status').children[0].props.onClick(); await settled() }
+  render().children[0].props.onClick()
+  assert.equal(selected(),'naiwa')
+  await sync()
+  assert.deepEqual(sent,['/naiwa status --json'])
+  assert.equal(selected(),'off')
+  const text = command.handler({rawInput:'status'}).text
+  assert.equal(row('status').children[1].children[0],text)
+  const {lastText, updatedAt, ...snapshot} = JSON.parse(settings.get(key))
+  assert.deepEqual(snapshot,control.state)
+  assert.equal(lastText,text)
+  hooks.length = 0
+  render().children[0].props.onClick()
+  assert.equal(selected(),'off')
+  legacy = true
+  control.state = {strength:'nailoong',resident:true,language:'auto',spell:''}
+  await sync()
+  assert.equal(selected(),'nailoong')
+  const good = settings.get(key)
+  harness.ctx.remote.commands.execute = async () => ({ok:true,value:{result:{kind:'success',text:'{"strength":"off"}'}}})
+  await sync()
+  assert.equal(settings.get(key),good)
+  assert.equal(selected(),'nailoong')
+  assert.match(row('status').children[1].children[0], /无法读取/)
+})
+
+function openChat(session, fetch) {
+  const {bundle, react, doc, context, settings} = petPage()
+  settings.set('naiwa-ism:pet','cycle')
+  context.fetch = fetch
+  const harness = fakeClientCtx()
+  harness.ctx.get = name => name === 'sessions' ? {binding:() => ({session})} : undefined
+  bundle.factory(() => react).apply(harness.ctx)
+  harness.slots.declare()
+  const {component,options} = harness.slots.registrations[0]
+  component({...options.inject('demo'), t:key => key, watchEnd:undefined})
+  const pet = doc.body.firstChild
+  pet.onclick({detail:0})
+  const [, , log, form] = doc.body.lastChild.children
+  const input = form.firstChild
+  return {pet, log, input, async say(text) {
+    input.value = text
+    input.oninput()
+    form.onsubmit({preventDefault() {}})
+    await settled()
+  }}
+}
+
+async function relayChat() {
+  const deliveries = [], requests = [], admitted = new Map()
+  const scenario = {deliveries, requests, outcome:'accept', answer:'新方案'}
+  let id = 0
+  const session = {
+    beginSubmission:() => ({requestId:'test-' + ++id, abandon() {}}),
+    async prompt(content, mode, _, requestId) {
+      const text = content[0].text
+      deliveries.push({text, mode, requestId})
+      if (scenario.outcome === 'reject') return {ok:false,error:{message:'offline'}}
+      admitted.set(requestId,text)
+      if (scenario.outcome === 'lost') throw new Error('lost acknowledgment')
+      return {ok:true,value:{accepted:true}}
+    },
+  }
+  const page = openChat(session, async (_, init) => {
+    const body = JSON.parse(init.body)
+    requests.push(body)
+    if (body.mode === 'history') return Response.json({turns:[],before:null})
+    if (body.mode === 'relay-prepare') return Response.json({kind:'success'})
+    if (body.mode === 'relay-receipt') {
+      if (!admitted.has(body.requestId)) return Response.json({kind:'error'}, {status:404})
+      return Response.json({kind:'success',text:admitted.get(body.requestId),seq:requests.length})
+    }
+    return Response.json({kind:'success',text:scenario.answer,seq:requests.length})
+  })
+  await settled()
+  return Object.assign(scenario,page)
+}
+
+test('询问插话功能只在桌宠回答，显式转达仍可发送问句', async () => {
+  const chat = await relayChat()
+  const questions = ['奶蛙，告诉主会话会打断当前任务吗？','告诉主会话 了吗？','让主会话继续会有什么影响？',
+    '告诉它这句话合适吗','告诉主会话这几个字是什么意思','Tell the main chat how does this work?']
+  for (const text of questions) await chat.say(text)
+  assert.deepEqual(chat.deliveries,[])
+  assert.deepEqual(chat.requests.filter(r => r.mode === 'chat').map(r => r.question),questions)
+  assert.ok(!chat.requests.some(r => r.mode.startsWith('relay-')))
+  await chat.say('告诉主会话：测试通过了吗？')
+  await chat.say('Tell the main chat: Is it done?')
+  await chat.say('让主会话先检查日志')
+  assert.deepEqual(chat.deliveries.map(d => d.text),['测试通过了吗？','Is it done?','先检查日志'])
+})
+
+test('相同转达请求在新讨论后重新拟稿并分配新 ID，原样重试复用同一 ID', async () => {
+  const chat = await relayChat()
+  const summarize = '把刚才的分析总结成一句发给主会话'
+  chat.outcome = 'reject'
+  chat.answer = '重启服务。'
+  await chat.say(summarize)
+  await chat.say(summarize)
+  assert.equal(chat.deliveries[1].requestId,chat.deliveries[0].requestId)
+  chat.outcome = 'accept'
+  chat.answer = '只读日志。'
+  await chat.say('现在不要重启，只读日志。')
+  await chat.say(summarize)
+  assert.deepEqual(chat.deliveries.map(d => d.text),['重启服务。','重启服务。','只读日志。'])
+  assert.notEqual(chat.deliveries[2].requestId,chat.deliveries[0].requestId)
+  assert.equal(chat.requests.filter(r => r.mode === 'relay-draft').length,2)
+})
+
+test('切换到文字相同的另一条回复时不沿用失败的提交', async () => {
+  const chat = await relayChat()
+  await chat.say('第一条')
+  await chat.say('第二条')
+  const relay = index => chat.log.children[index].children.find(n => n.textContent === '让奶蛙转达').onclick()
+  chat.outcome = 'reject'
+  relay(1)
+  await settled()
+  chat.outcome = 'accept'
+  relay(3)
+  await settled()
+  assert.equal(chat.deliveries[0].text,chat.deliveries[1].text)
+  assert.notEqual(chat.deliveries[0].requestId,chat.deliveries[1].requestId)
+})
+
+test('回执丢失后先按原 ID 查询，已入箱的指令不重复发送也不再触发中断', async () => {
+  const chat = await relayChat()
+  chat.outcome = 'lost'
+  const question = '告诉主会话：先检查日志'
+  await chat.say(question)
+  assert.equal(chat.input.value,question)
+  await chat.say(question)
+  assert.equal(chat.deliveries.length,1)
+  assert.equal(chat.requests.at(-1).mode,'relay-receipt')
+  assert.equal(chat.requests.at(-1).requestId,chat.deliveries[0].requestId)
+  assert.equal(chat.requests.at(-1).autoInterrupt,false)
+  assert.equal(chat.log.lastChild.firstChild.textContent,'奶蛙')
+})
+
+test('流式回复达到上限时保留原文，刷新后可续答，只有正常结束才庆祝', async t => {
+  const {petChatRoute} = await import('../plugin/lib/pet-chat.js')
+  const {mkdtempSync, rmSync} = await import('node:fs')
+  const {tmpdir} = await import('node:os')
+  const dir = mkdtempSync(join(tmpdir(), 'pet-continue-'))
+  t.after(() => rmSync(dir, {recursive:true, force:true}))
+  const calls = []
+  let finish = 'max-tokens'
+  const route = petChatRoute({
+    sessionController:{resolveAgent:async id => ({agent:{session:{id}, model:{current:()=>({provider:'deepseek',model:'test'})}}})},
+    llm:{async *stream() {
+      yield {type:'text-delta',text:finish === 'stop' ? '完成。' : '还差一步就'}
+      yield {type:'finish',reason:{kind:finish}}
+    }},
+  },join(dir,'memory.sqlite'))
+  const load = async () => {
+    const page = openChat({}, (path, init) => {
+      calls.push(JSON.parse(init.body))
+      return route.fetch(new Request(new URL(path,'http://localhost'),init))
+    })
+    await settled()
+    return page
+  }
+  const find = (line,text) => line.children.find(child => child.textContent === text)
+  let chat = await load()
+  await chat.say('说说进度')
+  assert.equal(chat.pet.hasAttribute('data-celebrating'),false)
+  assert.ok(find(chat.log.lastChild,'回复未完，已达到长度上限。'))
+  assert.equal(find(chat.log.lastChild,'让奶蛙转达'),undefined)
+  await chat.say('把刚才的建议转达给主会话')
+  assert.ok(!calls.some(c => c.mode.startsWith('relay-')))
+  chat = await load()
+  assert.equal(chat.log.lastChild.children[1].firstChild.textContent,'还差一步就')
+  chat.input.value = '还没写完的草稿'
+  chat.input.oninput()
+  finish = 'stop'
+  find(chat.log.lastChild,'继续回答').onclick()
+  await settled()
+  assert.equal(calls.at(-1).mode,'continue')
+  assert.equal(calls.at(-1).seq,1)
+  assert.equal(chat.input.value,'还没写完的草稿')
+  assert.equal(chat.pet.hasAttribute('data-celebrating'),true)
+  assert.equal(chat.log.lastChild.children[1].firstChild.textContent,'完成。')
+  chat = await load()
+  assert.ok(find(chat.log.children[1],'这段回复已在下方续写。'))
+  assert.equal(find(chat.log.children[1],'继续回答'),undefined)
+})
+
+test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭和卸载时清理', async () => {
+  const {settings, doc, backgroundChanges, played, react, context, bundle, getLongPress} = petPage()
+  let component, dispose, celebrate, nextReply, demoProps
+  const deliveries = []
+  let issued = 0, acceptRelay = true
+  const questions = []
   function install() {
     const harness = fakeClientCtx()
     harness.ctx.get = name => name === 'sessions' ? {binding(id) { return {session:{
@@ -557,13 +782,13 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
   const touch = {...pointer, target:log.firstChild, pointerType:'touch', preventDefault() {}}
   box.onpointerdown(touch)
   box.onpointermove({...touch, clientY:60})
-  assert.equal(longPress,undefined)
+  assert.equal(getLongPress(),undefined)
   let prevented = false
   const swipe = {cancelable:true,preventDefault() { prevented = true }}
   box.ontouchmove(swipe)
   assert.equal(prevented,false)
   box.onpointerdown(touch)
-  longPress()
+  getLongPress()()
   assert.equal(box.attrs.has('data-dragging'),true)
   box.ontouchmove(swipe)
   assert.equal(prevented,true)
@@ -649,6 +874,7 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
       return Response.json({kind:'success'})
     }
     assert.equal(body.mode,'relay-receipt')
+    if (!body.autoInterrupt) return Response.json({kind:'error'}, {status:404})
     assert.equal(body.autoInterrupt,true)
     assert.equal(prepared.at(-1),body.requestId)
     return Response.json({kind:'success',seq:82,text:'主会话已接收我转达的指令。\n\n' + deliveries.at(-1).text})
@@ -658,7 +884,6 @@ test('桌宠可从面板切换三种动作，恢复上次选择，并在关闭�
     input.oninput()
     form.onsubmit({preventDefault() {}})
   }
-  const settled = () => new Promise(resolve => setImmediate(resolve))
   nextReply = {ok:true,text:'先核对日志，再决定是否重启。'}
   say('你觉得要不要告诉主会话先查日志？')
   await settled()

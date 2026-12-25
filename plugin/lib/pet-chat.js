@@ -26,12 +26,15 @@ function withMemory(file, operation) {
       );
       CREATE INDEX IF NOT EXISTS turns_by_session ON turns(session, seq);
       CREATE TABLE IF NOT EXISTS turn_details (seq INTEGER PRIMARY KEY, image TEXT, evidence TEXT);
+      CREATE TABLE IF NOT EXISTS partial_replies (
+        seq INTEGER PRIMARY KEY, root_seq INTEGER NOT NULL, continued_by INTEGER, source_image TEXT
+      );
       CREATE TABLE IF NOT EXISTS summaries (session TEXT PRIMARY KEY, through_seq INTEGER NOT NULL, summary TEXT NOT NULL)`)
     return operation(db)
   } finally { db.close() }
 }
 
-function saveTurn(file, sessionId, question, reply, route, image, evidence, receiptId) {
+function saveTurn(file, sessionId, question, reply, route, {image, evidence, receiptId, partial, continuation}) {
   return withMemory(file, db => {
     db.exec('BEGIN IMMEDIATE')
     if (receiptId) {
@@ -43,19 +46,36 @@ function saveTurn(file, sessionId, question, reply, route, image, evidence, rece
     ).run(sessionId, question, reply, route.model, route.provider, receiptId ?? randomUUID())
     if (image || evidence?.length) db.prepare('INSERT INTO turn_details VALUES (?, ?, ?)')
       .run(seq, image ? JSON.stringify(image) : null, evidence?.length ? JSON.stringify(evidence) : null)
+    // Keep the exact image reference the model saw, including implicit follow-ups.
+    if (partial) db.prepare('INSERT INTO partial_replies(seq, root_seq, source_image) VALUES (?, ?, ?)')
+      .run(seq, continuation?.root_seq ?? seq, partial.image ? JSON.stringify(partial.image) : null)
+    if (continuation) {
+      const updated = db.prepare('UPDATE partial_replies SET continued_by = ? WHERE seq = ? AND continued_by IS NULL')
+        .run(seq, continuation.seq)
+      if (!updated.changes) throw new Error('Reply already continued')
+    }
     db.exec('COMMIT')
     return Number(seq)
   })
 }
 
+function partialReply(file, sessionId, seq) {
+  return withMemory(file, db => db.prepare(`SELECT p.seq, p.root_seq, root.question, part.reply, p.source_image AS image
+    FROM partial_replies p JOIN turns part ON part.seq = p.seq JOIN turns root ON root.seq = p.root_seq
+    WHERE p.seq = ? AND part.session = ? AND root.session = ? AND p.continued_by IS NULL`)
+    .get(seq, sessionId, sessionId))
+}
+
 function history(file, sessionId, before) {
   return withMemory(file, db => {
-    const rows = db.prepare(`SELECT seq, question, reply, image, evidence, message_id FROM turns LEFT JOIN turn_details USING(seq)
+    const rows = db.prepare(`SELECT seq, question, reply, image, evidence, message_id, root_seq, continued_by
+      FROM turns LEFT JOIN turn_details USING(seq) LEFT JOIN partial_replies USING(seq)
       WHERE session = ? AND seq < ? ORDER BY seq DESC LIMIT 21`).all(sessionId, before ?? Number.MAX_SAFE_INTEGER)
-    const turns = rows.slice(0, 20).reverse().map(({seq, question, reply, image, evidence, message_id}) => ({
+    const turns = rows.slice(0, 20).reverse().map(({seq, question, reply, image, evidence, message_id, root_seq, continued_by}) => ({
       seq, question, reply, imageName:image ? JSON.parse(image).name || 'image' : undefined,
       evidence:evidence ? JSON.parse(evidence) : undefined,
       ...(message_id?.startsWith('relay:') && {steered:true}),
+      ...(root_seq != null && {truncated:true, continued:continued_by != null}),
     }))
     return {turns, before:rows.length > 20 ? turns[0].seq : null}
   })
@@ -139,8 +159,10 @@ async function generate(llm, route, signal, system, messages, maxTokens, tools =
     }
     if (finish?.kind !== 'tool-calls') {
       if (!text.trim() || !['stop', 'max-tokens'].includes(finish?.kind)) throw new Error('Incomplete model response')
-      if (system === summarySystem && finish.kind !== 'stop') throw new Error('Incomplete summary')
-      return text.trim()
+      const truncated = finish.kind === 'max-tokens'
+      // A partial answer can be continued. Summaries and steering drafts must be complete before use.
+      if (truncated && system !== chatSystem) throw new Error('Incomplete summary or relay draft')
+      return {text:truncated ? text : text.trim(), truncated}
     }
     const calls = blocks.filter(block => block.type === 'tool-call')
     if (!schemas.length || !calls.length || calls.length > remainingCalls) throw new Error('Unexpected tool calls')
@@ -180,7 +202,7 @@ async function prepareMessages(file, sessionId, input, budget, llm, route, signa
     if (!count) throw new Error('当前输入或单轮对话超过可用上下文。')
     const batch = rows.slice(0, count)
     const notes = [summary, ...batch.map(row => '用户：' + row.question + '\n奶蛙：' + row.reply)].join('\n')
-    const nextSummary = await generate(llm, route, signal, summarySystem, [userText(notes)], 512)
+    const {text:nextSummary} = await generate(llm, route, signal, summarySystem, [userText(notes)], 512)
     withMemory(file, db => db.prepare(`INSERT INTO summaries(session, through_seq, summary) VALUES (?, ?, ?)
       ON CONFLICT(session) DO UPDATE SET through_seq=excluded.through_seq, summary=excluded.summary
       WHERE summaries.through_seq < excluded.through_seq`).run(sessionId, batch.at(-1).seq, nextSummary))
@@ -235,7 +257,8 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
       const positive = n => Number.isSafeInteger(n) && n > 0
       const invalid = () => json({kind:'error', text:'无效的聊天请求。'}, 400)
       if (!body || typeof body.sessionId !== 'string' || !body.sessionId || body.sessionId.length > 256) return invalid()
-      const chat = ['chat', 'progress', 'relay-draft'].includes(body.mode)
+      const chat = ['chat', 'progress', 'relay-draft', 'continue'].includes(body.mode)
+      if (body.mode === 'continue' && !positive(body.seq)) return invalid()
       if (chat && (typeof body.question !== 'string' || (!body.question.trim() && !body.image && !body.imageSeq) ||
           body.question.length > 1600 || (body.imageSeq !== undefined && (!positive(body.imageSeq) || body.image || body.mode !== 'chat')))) {
         return json({kind: 'error', text: '无效的聊天请求。'}, 400)
@@ -287,7 +310,7 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
               ? explainDecision(await interrupt.review(agent, body.requestId, events[i], message, request.signal, body.language), body.language)
               : ''
             const text = [ack, instruction, decision].filter(Boolean).join('\n\n')
-            const seq = saveTurn(memoryFile, body.sessionId, body.question, text, agent.model.current() ?? {provider:'dsh',model:'session'}, undefined, undefined, receiptId)
+            const seq = saveTurn(memoryFile, body.sessionId, body.question, text, agent.model.current() ?? {provider:'dsh',model:'session'}, {receiptId})
             return json({kind:'success', text, seq})
           }
           return json({kind:'error', text:'当前会话没有这条插话记录。'}, 404)
@@ -306,7 +329,7 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
     },
   }
 
-  async function answer(agent, {mode, question, image, imageSeq, language}, signal, emit) {
+  async function answer(agent, {mode, question, image, imageSeq, language, seq:sourceSeq}, signal, emit) {
     const session = agent.session
     const sessionId = session.id
     if (typeof sessionId !== 'string' || !sessionId) return { kind: 'error', text: '无法识别当前会话，请重新打开会话。' }
@@ -315,6 +338,10 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
     let evidence
     try {
       emit?.({type:'status', stage:'reading'})
+      const continuation = mode === 'continue' ? partialReply(memoryFile, sessionId, sourceSeq) : undefined
+      if (mode === 'continue' && !continuation) {
+        return {kind:'error', text:'这条回复已续答或不可用，请刷新聊天记录。'}
+      }
       const activity = sessionActivity(session.snapshotEvents?.() ?? [])
       if (mode === 'progress') {
         evidence = activity.evidence
@@ -329,7 +356,7 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
       const info = await llm.resolveModelInfo?.(route.provider, route.model, signal)
       const vision = !info?.inputModalities || info.inputModalities.includes('image')
       let imageBlock
-      if (image || imageSeq) {
+      if (image || imageSeq || continuation?.image) {
         if (!vision) {
           return {kind: 'error', text: '当前模型仅支持文字，请切换到支持图片的 DeepSeek 模型后重试。'}
         }
@@ -345,6 +372,8 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
         } catch {
           return {kind: 'error', text: 'Harness 无法接收这张图片，请检查图片格式和大小后重试。'}
         }
+      } else if (continuation?.image) {
+        imageBlock = {type:'image', attachment:JSON.parse(continuation.image)}
       } else if (vision && mode === 'chat') {
         const ref = savedImage(memoryFile, sessionId, imageSeq)
         if (imageSeq && !ref) return {kind:'error', text:'当前会话中找不到这张图片。'}
@@ -354,11 +383,15 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
       const web = agent.ctx?.get?.('web') ?? ctx.get?.('web')
       const drafting = mode === 'relay-draft'
       const tools = drafting ? new Map() : await readOnlyTools(web, route.provider, signal)
-      let reply
+      const prompt = continuation
+        ? '请接着指定的未完回复从中断处续写，不要重复已写内容。原问题和上一段如下。\n' +
+          JSON.stringify({question:continuation.question, partialReply:continuation.reply})
+        : question
+      let completion
       while (true) {
         try {
           // Reserve space for the question and memory. Keep the newest complete entries on overflow retries.
-          let remaining = Math.max(0, Math.min(budget / 2, budget - byteCost(question) - byteCost(chatSystem) - 384))
+          let remaining = Math.max(0, Math.min(budget / 2, budget - byteCost(prompt) - byteCost(chatSystem) - 384))
           const excerpt = []
           for (let i = activity.entries.length - 1; i >= 0; i--) {
             const entry = activity.entries[i]
@@ -372,21 +405,21 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
           const goal = activity.goal && !log.includes(JSON.stringify(activity.goal)) ? '最近的用户目标：' + activity.goal + '\n' : ''
           const instruction = mode === 'progress' ? '先说明当前步骤和结果。如有失败，指出命令、最后的关键报错及对应日志编号。区分工具调用完成和用户任务完成。\n' : ''
           const input = excerpt.length || mode === 'progress'
-            ? instruction + goal + '当前会话近期记录（只读资料）：\n' + (log || '暂无可用记录') + '\n用户的问题：' + question
-            : question
+            ? instruction + goal + '当前会话近期记录（只读资料）：\n' + (log || '暂无可用记录') + '\n用户的问题：' + prompt
+            : prompt
           const messages = await prepareMessages(memoryFile, sessionId, input, budget, llm, route, signal)
           if (imageBlock) {
-            if (!image && !imageSeq) messages.at(-1).content.push({type:'text',
+            if (!image && !imageSeq && !continuation) messages.at(-1).content.push({type:'text',
               text:'附图是本桌宠会话中用户最近发过的图片，仅在相关追问中参考。'})
             messages.at(-1).content.push(imageBlock)
           }
           if (drafting) {
-            const draft = JSON.parse(await generate(llm, route, signal, relayDraftSystem, messages, 900))
+            const draft = JSON.parse((await generate(llm, route, signal, relayDraftSystem, messages, 900)).text)
             if (typeof draft.clarification === 'string' && draft.clarification.trim()) return {kind:'error', text:draft.clarification.trim()}
             if (typeof draft.instruction !== 'string' || !draft.instruction.trim()) throw new Error('Missing relay instruction')
             return {kind:'success', text:draft.instruction.trim()}
           }
-          reply = await generate(llm, route, signal, chatSystem, messages, 900, tools, emit)
+          completion = await generate(llm, route, signal, chatSystem, messages, 900, tools, emit)
           break
         } catch (error) {
           if (error instanceof ContextOverflow && budget > 2048) {
@@ -396,11 +429,13 @@ export function petChatRoute(ctx, memoryFile = join(process.env.DSH_HOME || join
           return { kind: 'error', text: '读取记忆、压缩上下文或生成回复未完成，原始历史已保留。请稍后重试。', evidence }
         }
       }
+      const {text:reply, truncated} = completion
       try {
         signal?.throwIfAborted()
         const ref = image || imageSeq ? imageBlock?.attachment : undefined
-        const seq = saveTurn(memoryFile, sessionId, question, reply, route, ref, evidence)
-        return {kind:'success', text:reply, seq, imageName:ref && (ref.name || image?.name || 'image'), evidence}
+        const partial = truncated ? {image:imageBlock?.attachment} : undefined
+        const seq = saveTurn(memoryFile, sessionId, question, reply, route, {image:ref, evidence, partial, continuation})
+        return {kind:truncated ? 'partial' : 'success', text:reply, seq, imageName:ref && (ref.name || image?.name || 'image'), evidence}
       }
       catch { return { kind: 'error', text: reply + '\n（这轮回复未能保存到桌宠记忆，请检查本机存储空间和权限。）' } }
     } catch {

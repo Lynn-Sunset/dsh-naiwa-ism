@@ -31,7 +31,7 @@ const RESIDENT_ALIASES = { on: true, off: false, true: true, false: false, 开: 
 const LANGUAGE_ALIASES = { auto: 'auto', zh: 'zh', en: 'en', 中文: 'zh', 英文: 'en' }
 
 /** 命令语法提示（错误文案与 input.hint 共用）。 */
-export const SYNTAX_HINT = 'status | strength <off|naiwa|nailoong> | resident <on|off> | language <auto|zh|en> | spell <文本> | reset'
+export const SYNTAX_HINT = 'status [--json] | strength <off|naiwa|nailoong> | resident <on|off> | language <auto|zh|en> | spell <文本> | reset'
 
 const INVALID = '参数不合法：'
 
@@ -57,7 +57,7 @@ export function createControl(options) {
 /**
  * 解析命令名之后的原始输入。
  * @param {unknown} rawInput 原始输入（可能带前导空白）。
- * @returns {{ kind: string, value?: string, raw?: string }} 操作。
+ * @returns {{ kind: string, value?: string, raw?: string, json?: boolean }} 操作。
  */
 export function parseOperation(rawInput) {
   const text = typeof rawInput === 'string' ? rawInput.trim() : ''
@@ -65,7 +65,7 @@ export function parseOperation(rawInput) {
   const space = text.indexOf(' ')
   const verb = space === -1 ? text : text.slice(0, space)
   const rest = space === -1 ? '' : text.slice(space + 1).trim()
-  if (verb === 'status') return { kind: 'status' }
+  if (verb === 'status') return rest === '--json' ? { kind: 'status', json: true } : { kind: 'status' }
   if (verb === 'reset') return { kind: 'reset' }
   if (verb === 'strength') return { kind: 'strength', value: rest }
   if (verb === 'resident') return { kind: 'resident', value: rest }
@@ -186,7 +186,10 @@ export function buildNaiwaCommand(control) {
       const raw = invocation !== null && typeof invocation === 'object' && typeof invocation.rawInput === 'string'
         ? invocation.rawInput
         : ''
-      const result = applyOperation(control, parseOperation(raw))
+      const operation = parseOperation(raw)
+      const result = applyOperation(control, operation)
+      // The command transport only preserves kind and text. Reuse naiwa_config's structured snapshot.
+      if (operation.json) return { kind: 'success', text: JSON.stringify(canonical(control, 'get', false, result)) }
       return result.ok
         ? { kind: 'success', text: result.text }
         : { kind: 'error', text: result.text }
