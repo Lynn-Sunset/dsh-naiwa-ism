@@ -752,7 +752,22 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             appendInline(node, heading ? heading[1] || heading[2] : line)
             item.append(node)
           }
+          if (Number.isInteger(meta.reasoningCount)) {
+            const count = meta.reasoningCount
+            const source = count > 0
+              ? (english() ? 'Used ' + count + ' saved reasoning ' + (count === 1 ? 'excerpt' : 'excerpts') :
+                '已参考主会话的 ' + count + ' 段思考记录')
+              : ui('本次未引用思考记录')
+            item.append(el('small', source))
+          }
           if (meta.evidence?.length) item.append(evidenceView(meta.evidence, chatSession))
+          if (meta.progressUpdate) {
+            const note = el('div')
+            note.className = 'naiwa-progress-update'
+            note.setAttribute('role', 'note')
+            note.append(el('strong', ui('答复结束时的更新')), el('div', meta.progressUpdate))
+            item.append(note)
+          }
           item.append(copyButton(text, '复制消息'))
           if (meta.truncated) {
             item.append(el('small', ui(meta.continued ? '这段回复已在下方续写。' : '回复未完，已达到长度上限。')))
@@ -842,7 +857,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         const actions = el('div')
         const progress = el('button', '看进度')
         progress.type = 'button'
-        progress.title = '读取所选会话的近期活动，请奶蛙总结'
+        progress.title = '根据所选会话已保存的思考和操作记录总结进度'
         const send = el('button', '发送')
         send.type = 'submit'
         const imagePicker = el('input')
@@ -888,7 +903,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
             const known = new Set(t.lines.map(line => line[2]?.seq))
             const lines = page.turns.filter(turn => !known.has(turn.seq)).flatMap(turn => [
               ['你', turn.question, {seq:turn.seq, imageName:turn.imageName}],
-              ['奶蛙', turn.reply, {seq:turn.seq, evidence:turn.evidence, steered:turn.steered,
+              ['奶蛙', turn.reply, {seq:turn.seq, evidence:turn.evidence, steered:turn.steered, reasoningCount:turn.reasoningCount, progressUpdate:turn.progressUpdate,
                 truncated:turn.truncated, continued:turn.continued}],
             ])
             t.lines.unshift(...lines)
@@ -927,7 +942,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
           input.placeholder = ui('写给奶蛙…')
           input.setAttribute('aria-label', ui('写给奶蛙'))
           progress.textContent = ui('看进度')
-          progress.title = ui('读取所选会话的近期活动，请奶蛙总结')
+          progress.title = ui('根据所选会话已保存的思考和操作记录总结进度')
           attach.textContent = ui('添加图片')
           attachment.title = ui('移除图片')
           send.textContent = ui('发送')
@@ -1050,7 +1065,9 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
               if (result.seq) { meta.seq = result.seq; delete meta.preview }
             }
             t.lines.push([result.ok ? '奶蛙' : '提示', result.text,
-              {seq:result.seq, evidence:result.evidence ?? t.evidence, steered:!!steering, truncated:result.truncated}])
+              {seq:result.seq, evidence:result.evidence ?? t.evidence, reasoningCount:result.reasoningCount,
+                progressUpdate:result.progressUpdate,
+                steered:!!steering, truncated:result.truncated}])
             if (!result.ok && mode === 'chat' && !t.draft) t.draft = question
           } catch (error) {
             const notice = steering ? [ui('主会话未确认接收，可以重试。'), error?.message].filter(Boolean).join(' ') : '发送中断，请重试。'
@@ -1189,6 +1206,8 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
 .naiwa-steps summary{cursor:pointer;overflow-wrap:anywhere}
 .naiwa-steps button{margin:3px}
 .naiwa-steps pre{max-height:16em;overflow:auto}
+.naiwa-progress-update{background:#eaf2ef;border-inline-start:3px solid #37826c;border-radius:6px;padding:7px 10px;margin:8px 0;color:#204d40;line-height:1.55}
+.naiwa-progress-update strong{font-size:13px}
 @media(prefers-reduced-motion:reduce){.naiwa-pet[data-working] picture{animation:none;transform:none}}
 @media(prefers-reduced-motion:reduce){.naiwa-pet[data-celebrating] .naiwa-jump{opacity:0}.naiwa-pet[data-celebrating] picture{visibility:visible}}
 .naiwa-chat-log p{margin:6px 0}
@@ -1253,7 +1272,9 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
         "写给奶蛙…": "Message Naiwa…",
         "写给奶蛙": "Message Naiwa",
         "看进度": "Check progress",
-        "读取所选会话的近期活动，请奶蛙总结": "Summarize recent activity in the selected session",
+        "根据所选会话已保存的思考和操作记录总结进度": "Summarize saved reasoning and activity in the selected session",
+        "本次未引用思考记录": "No saved reasoning used for this reply",
+        "答复结束时的更新": "Update at the end of this reply",
         "发送": "Send",
         "添加图片": "Add image",
         "移除图片": "Remove image",
@@ -1652,7 +1673,7 @@ if (globalThis.window && globalThis.window.__ModuleLoader__) {
           const truncated = result.kind === 'partial' && mode !== 'relay-draft'
           if (typeof result.text === 'string') return {ok:response.ok && (result.kind === 'success' || truncated), text:result.text,
             ...(truncated && {truncated:true}),
-            ...(receive && {seq:result.seq, evidence:result.evidence})}
+            ...(receive && {seq:result.seq, evidence:result.evidence, reasoningCount:result.reasoningCount, progressUpdate:result.progressUpdate})}
         } catch (_) { /* The route can be unavailable during host reload. */ }
         return { ok: false, text: '桌宠独立聊天接口不可用，请重启 DeepSeek Harness 并刷新页面。' }
       }

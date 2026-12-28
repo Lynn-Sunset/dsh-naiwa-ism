@@ -95,7 +95,7 @@ function countProtected(text) {
 test('F1 package.json / locale 可解析；exports 完整；无依赖与 engines', async () => {
   const pkg = await readJson('package.json')
   assert.equal(pkg.name, '@local/dsh-naiwa-ism')
-  assert.equal(pkg.version, '1.8.1')
+  assert.equal(pkg.version, '1.9.1')
   assert.equal((await readJson('../package.json')).version, pkg.version)
   assert.equal(pkg.type, 'module')
   for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'engines']) {

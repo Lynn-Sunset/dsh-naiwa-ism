@@ -533,7 +533,7 @@ function openChat(session, fetch) {
   pet.onclick({detail:0})
   const [, , log, form] = doc.body.lastChild.children
   const input = form.firstChild
-  return {pet, log, input, async say(text) {
+  return {pet, log, input, progress:form.children[1].firstChild, async say(text) {
     input.value = text
     input.oninput()
     form.onsubmit({preventDefault() {}})
@@ -629,6 +629,44 @@ test('回执丢失后先按原 ID 查询，已入箱的指令不重复发送也�
   assert.equal(chat.requests.at(-1).requestId,chat.deliveries[0].requestId)
   assert.equal(chat.requests.at(-1).autoInterrupt,false)
   assert.equal(chat.log.lastChild.firstChild.textContent,'奶蛙')
+})
+
+test('点击看进度才查询快照，思考记录数量和答完时的更新在刷新后仍可见', async () => {
+  const requests = [], turns = []
+  const load = async () => {
+    const page = openChat({}, async (_, init) => {
+      const body = JSON.parse(init.body)
+      requests.push(body.mode)
+      if (body.mode === 'history') return Response.json({turns,before:null})
+      const seq = turns.length + 1
+      const reply = '等待验证。'
+      const reasoningCount = seq === 1 ? 2 : 0
+      const progressUpdate = seq === 1 ? '测试已完成。' : undefined
+      turns.push({seq,question:body.question,reply,reasoningCount,progressUpdate})
+      const done = {type:'done',kind:'success',seq,text:reply,reasoningCount,progressUpdate}
+      return new Response(JSON.stringify(done) + '\n',{headers:{'Content-Type':'application/x-ndjson'}})
+    })
+    await settled()
+    return page
+  }
+  let page = await load()
+  assert.deepEqual(requests,['history'])
+  assert.match(page.progress.title,/已保存的思考/)
+  page.progress.onclick()
+  await settled()
+  const labels = () => page.log.children.flatMap(row => row.children.map(node => node.textContent).filter(Boolean))
+  const updates = () => page.log.children.flatMap(row=>row.children.filter(node=>node.className==='naiwa-progress-update'))
+    .map(note=>Array.from(note.children,child=>child.textContent))
+  assert.ok(labels().includes('已参考主会话的 2 段思考记录'))
+  assert.deepEqual(updates(),[['答复结束时的更新','测试已完成。']])
+  page = await load()
+  assert.ok(labels().includes('已参考主会话的 2 段思考记录'))
+  assert.deepEqual(updates(),[['答复结束时的更新','测试已完成。']])
+  page.progress.onclick()
+  await settled()
+  assert.ok(labels().includes('本次未引用思考记录'))
+  assert.equal(updates().length,1)
+  assert.deepEqual(requests,['history','progress','history','progress'])
 })
 
 test('流式回复达到上限时保留原文，刷新后可续答，只有正常结束才庆祝', async t => {

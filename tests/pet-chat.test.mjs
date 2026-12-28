@@ -1,5 +1,5 @@
 import test from 'node:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
@@ -11,6 +11,7 @@ function temporaryMemory(t) {
 }
 import assert from 'node:assert/strict'
 import { petChatRoute } from '../plugin/lib/pet-chat.js'
+import { recheckProgress, savedReasoning, sessionActivity } from '../plugin/lib/pet-progress.js'
 
 function petChatCommand(ctx, file) {
   let current
@@ -30,7 +31,7 @@ test('闲聊与看进度都读取当前会话的近期活动，切换会话不�
     yield { type: 'text-delta', text: '在呢。' }
     yield { type: 'finish', reason: { kind: 'stop' } }
   } } }, temporaryMemory(t))
-  const session = { id: 'one', snapshotEvents() {
+  const session = { id: 'one', seq:2, snapshotEvents() {
     reads++
     return [{type:'tool/result',data:{message:{callId:'test-1',content:[{type:'text',text:'68 tests passed'}]}}}, { type: 'assistant/message', data: { message: { content: [{type:'text', text:'代码已提交'}] } } }]
   } }
@@ -221,6 +222,267 @@ function petApi(ctx, file, events = []) {
   return {post, json:async body => (await post(body)).json(),
     preview:(seq, id) => route.fetch(new Request(url + '?sessionId=' + id + '&seq=' + seq))}
 }
+
+test('进度将已保存思考和实际结果分开，只将数量和工具证据返回给面板', async t => {
+  const file = temporaryMemory(t)
+  const events = [
+    {seq:1,type:'user/message',data:{content:[{type:'text',text:'验证构建'}]}},
+    {seq:2,type:'assistant/message',data:{turn:1,step:1,message:{role:'assistant',content:[
+      {type:'reasoning',text:'SAVED_BLOCK_1'}, {type:'text',text:'准备构建'},
+      {type:'reasoning',text:'SAVED_BLOCK_2'},
+    ]}}},
+    {seq:3,type:'tool/call',data:{turn:1,callId:'c',name:'shell',arguments:'{"command":"npm run build"}'}},
+    {seq:4,type:'tool/result',data:{turn:1,callId:'c',message:{content:[
+      {type:'text',text:'Missing module\n[exit code: 1]'}, {type:'reasoning',text:'TOOL_BLOCK'},
+    ]}}},
+  ]
+  const calls = []
+  const api = petApi({get:key => key === 'web' ? {searchReady:async()=>true} : undefined,
+    llm:{async *stream(request) {
+      calls.push(request)
+      yield {type:'text-delta',text:'构建失败。'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }}}, file, events)
+  const stream = await (await api.post({mode:'progress',question:'进度？'},true)).text()
+  const frames = stream.trim().split('\n').map(JSON.parse)
+  assert.equal(calls.length,1)
+  const lastInput = calls[0].messages.at(-1).content[0].text
+  assert.match(lastInput,/准备构建/)
+  assert.match(lastInput,/Missing module/)
+  assert.match(lastInput,/思考摘录.*\n.*SAVED_BLOCK_1.*\n.*SAVED_BLOCK_2/)
+  assert.doesNotMatch(lastInput,/TOOL_BLOCK/)
+  assert.match(calls[0].system,/区分计划和已完成/)
+  assert.equal(calls[0].tools,undefined)
+  assert.equal(frames.at(-1).reasoningCount,2)
+  assert.equal(frames.at(-1).evidence[0].status,'failed')
+  assert.doesNotMatch(stream,/SAVED_BLOCK|TOOL_BLOCK/)
+  assert.equal((await api.post({mode:'log',seq:2})).status,404)
+  assert.doesNotMatch((await api.json({mode:'log',seq:4})).text,/TOOL_BLOCK/)
+  const history = await petApi({},file).json({mode:'history'})
+  assert.equal(history.turns[0].reasoningCount,2)
+  assert.doesNotMatch(JSON.stringify(history),/SAVED_BLOCK/)
+  assert.ok(!readFileSync(file).includes('SAVED_BLOCK'))
+})
+
+test('询问主会话思路按需读取，闲聊、转达草稿和其他会话不附带思考摘录', async t => {
+  const calls = []
+  const command = petChatCommand({llm:{async *stream(request) {
+    calls.push(request.messages.at(-1).content[0].text)
+    yield {type:'text-delta',text:'{"instruction":"核对日志"}'}
+    yield {type:'finish',reason:{kind:'stop'}}
+  }}},temporaryMemory(t))
+  let reads = 0
+  const events = [{seq:10,type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'ONLY_IN_ONE'}]}}}]
+  const agent = {session:{id:'one',get seq(){return events.length},snapshotEvents() { reads++; return events.slice() }},
+    model:{current:()=>({provider:'deepseek',model:'test'})}}
+  const ask = (question,mode = 'chat') => command.handler({agent,rawInput:JSON.stringify({mode,question})})
+  assert.equal((await ask('你好')).reasoningCount,undefined)
+  assert.doesNotMatch(calls.at(-1),/ONLY_IN_ONE/)
+  assert.equal((await ask('什么是思维链？')).reasoningCount,undefined)
+  assert.doesNotMatch(calls.at(-1),/ONLY_IN_ONE/)
+  for (const question of ['主 Agent 在想什么？','它为什么这么做？','What is the main agent thinking?']) {
+    assert.equal((await ask(question)).reasoningCount,1)
+    assert.match(calls.at(-1),/ONLY_IN_ONE/)
+  }
+  await ask('把刚才的讨论发给主会话','relay-draft')
+  assert.doesNotMatch(calls.at(-1),/ONLY_IN_ONE/)
+  assert.equal(reads,6)
+  events.push({type:'turn/start',data:{turn:2}})
+  assert.equal((await ask('进度？','progress')).reasoningCount,0)
+  assert.doesNotMatch(calls.at(-1),/ONLY_IN_ONE/)
+  agent.session = {id:'two',snapshotEvents:()=>[]}
+  assert.equal((await ask('进度？','progress')).reasoningCount,0)
+  assert.doesNotMatch(calls.at(-1),/ONLY_IN_ONE/)
+})
+
+test('流式汇报结束后只查一次增量，更新原工具卡片并单独保存提醒，原答不变', async t => {
+  const file = temporaryMemory(t)
+  const log = [
+    {seq:0,type:'turn/start',data:{turn:1}},
+    {seq:1,type:'tool/call',data:{turn:1,callId:'test',name:'run_tests',arguments:'{"command":"node --test"}'}},
+  ]
+  const reads = []
+  const session = {id:'quick', get seq(){return log.length}, snapshotEvents(...range){
+    reads.push(range)
+    return log.slice(...range)
+  }}
+  const agent = {session,model:{current:()=>({provider:'deepseek',model:'flash'})}}
+  let calls = 0
+  const route = petChatRoute({sessionController:{resolveAgent:async()=>({agent})},llm:{async *stream(){
+    calls++
+    yield {type:'text-delta',text:'测试还在跑。'}
+    log.push({seq:2,type:'tool/result',data:{turn:1,message:{toolCallId:'test',content:[
+      {type:'text',text:'ℹ tests 8\nℹ pass 8\nℹ fail 0\n[exit code: 0]'},
+    ]}}},{seq:3,type:'assistant/message',data:{turn:1,message:{content:[
+      {type:'reasoning',text:'NEW_PRIVATE_BLOCK'}, {type:'text',text:'NEW_ANSWER_TEXT'},
+    ]}}},{seq:4,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}})
+    yield {type:'finish',reason:{kind:'stop'}}
+  }}},file)
+  const response = await route.fetch(new Request('http://localhost'+route.path,{method:'POST',
+    headers:{'content-type':'application/json',accept:'application/x-ndjson'},
+    body:JSON.stringify({sessionId:'quick',mode:'progress',question:'看进度'})}))
+  const raw = await response.text()
+  const frames = raw.trim().split('\n').map(JSON.parse)
+  const done = frames.at(-1)
+  assert.equal(calls,1)
+  assert.deepEqual(reads,[[],[2,5]])
+  assert.equal(frames.find(f=>f.type==='evidence').evidence[0].status,'running')
+  assert.equal(frames.filter(f=>f.progressUpdate).length,1)
+  assert.equal(done.type,'done')
+  assert.equal(done.text,'测试还在跑。')
+  assert.equal(done.reasoningCount,0)
+  assert.match(done.progressUpdate,/run_tests #1.*进行中 → 已完成.*8 项通过，0 项失败.*本轮已结束/)
+  assert.deepEqual(done.evidence.map(s=>[s.command,s.status,s.callSeq,s.resultSeq]),[['node --test','completed',1,2]])
+  assert.doesNotMatch(raw,/NEW_PRIVATE_BLOCK|NEW_ANSWER_TEXT/)
+  const history = await petApi({},file).json({mode:'history',sessionId:'quick'})
+  assert.equal(history.turns.length,1)
+  assert.equal(history.turns[0].reply,done.text)
+  assert.equal(history.turns[0].progressUpdate,done.progressUpdate)
+  assert.deepEqual(history.turns[0].evidence,done.evidence)
+  assert.ok(!readFileSync(file).includes('NEW_PRIVATE_BLOCK'))
+})
+
+test('复查按轮次和调用编号匹配并行结果，并保留失败、新步骤及中断状态', () => {
+  const call = (seq,turn,callId,name)=>({seq,type:'tool/call',data:{turn,callId,name,arguments:'{}'}})
+  const result = (seq,turn,callId,text)=>({seq,type:'tool/result',data:{turn,callId,message:{content:[{type:'text',text}]}}})
+  const before = [call(0,1,'a','compile'),call(1,1,'b','lint')]
+  const check = delta=>recheckProgress({seq:before.length+delta.length,snapshotEvents:()=>delta},before.length,sessionActivity(before),'en')
+  const update = check([result(2,1,'b','[exit code: 3]'),call(3,1,'c','fix')])
+  assert.match(update.text,/lint #1 · running → failed \(exit 3\).*fix #3 · running/)
+  assert.deepEqual(update.evidence.map(s=>[s.tool,s.status]),[['fix','running'],['lint','failed'],['compile','running']])
+  const stopped = check([result(2,1,'a','[stopped: cancelled]'),{seq:3,type:'turn/end',data:{turn:1,reason:{kind:'aborted'}}}])
+  assert.match(stopped.text,/compile #0 · running → interrupted.*main turn was interrupted/)
+  assert.equal(stopped.evidence[1].status,'unconfirmed')
+  const next = check([{seq:2,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}},
+    {seq:3,type:'turn/start',data:{turn:2}},call(4,2,'a','next'),result(5,2,'a','ok')])
+  assert.match(next.text,/next #4 · finished.*new turn/)
+  assert.doesNotMatch(next.text,/compile|running →/)
+  assert.equal(check([result(2,1,'b','[still running after 3s]')]),undefined)
+})
+
+test('只检查最后 48 个新事件，内部事件和新增的思考块不触发提示', () => {
+  const before = sessionActivity([])
+  const reads = []
+  const session = {seq:9000,snapshotEvents(start,end) {
+    reads.push([start,end])
+    return [{type:'step/start',data:{}},{type:'assistant/attempt',data:{}},{type:'request/header',data:{}},
+      {type:'assistant/message',data:{message:{content:[{type:'reasoning',text:'PRIVATE'}]}}},
+      {type:'assistant/message',data:{interrupted:true,message:{content:[{type:'text',text:'unfinished'}]}}}]
+  }}
+  assert.equal(recheckProgress(session,9000,before),undefined)
+  assert.equal(recheckProgress(session,12,before),undefined)
+  assert.deepEqual(reads,[[8952,9000]])
+})
+
+test('普通问进度与续答支持增量提示，闲聊不提醒，无序号宿主不把旧记录当作变化', async t => {
+  const events = [{seq:10,type:'turn/start',data:{turn:1}}]
+  let count = 0
+  const api = petApi({llm:{async *stream(){
+    count++
+    if (count !== 2) events.push({type:'tool/call',data:{turn:1,callId:'t'+count,name:'op'+count,arguments:'{}'}})
+    yield {type:'text-delta',text:'原答'}
+    yield {type:'finish',reason:{kind:count===3?'max-tokens':'stop'}}
+  }}},temporaryMemory(t),events)
+  assert.equal((await api.json({mode:'chat',question:'你好'})).progressUpdate,undefined)
+  assert.equal((await api.json({mode:'progress',question:'进度？'})).progressUpdate,undefined)
+  const first = await api.json({mode:'chat',question:'主 Agent 在做什么？'})
+  assert.match(first.progressUpdate,/op3.*进行中/)
+  assert.equal(first.evidence,undefined)
+  const more = await api.json({mode:'continue',seq:first.seq,question:'继续回答'})
+  assert.match(more.progressUpdate,/op4.*进行中/)
+  assert.doesNotMatch(more.progressUpdate,/op3/)
+})
+
+test('复查异常或会话被替换时保留成功答复，不读别的会话', async t => {
+  const original = {id:'one',seq:0,snapshotEvents(start){
+    if(start!=null) throw new Error('tail unavailable')
+    return []
+  }}
+  const agent = {session:original,model:{current:()=>({provider:'deepseek',model:'test'})}}
+  let otherReads=0
+  const ask=petChatCommand({llm:{async *stream(){
+    if(original.seq++>0) agent.session={id:'two',snapshotEvents(){otherReads++;return []}}
+    yield {type:'text-delta',text:'原答'}
+    yield {type:'finish',reason:{kind:'stop'}}
+  }}},temporaryMemory(t))
+  for(let i=0;i<2;i++){
+    const reply=await ask.handler({agent,rawInput:JSON.stringify({mode:'progress',question:'看进度'})})
+    assert.equal(reply.kind,'success')
+    assert.equal(reply.text,'原答')
+    assert.equal(reply.progressUpdate,undefined)
+  }
+  assert.equal(otherReads,0)
+})
+
+test('仅取最近三段已提交的模型思考，排除继承记录、其他角色、失败尝试与未完成的流', () => {
+  const message = (seq,text) => ({seq,type:'assistant/message',data:{turn:2,step:seq,message:{content:[{type:'reasoning',text}]}}})
+  const events = [
+    message(1,'inherited'), message(2,'a'), message(3,'b'), message(4,'c'), message(5,'d'),
+    {...message(6,'attempt'),type:'assistant/attempt'},
+    {type:'assistant/message',data:{message:{role:'user',content:[{type:'reasoning',text:'user'}]}}},
+    {type:'assistant/message',data:{interrupted:true,message:message(8,'interrupted').data.message}},
+    {type:'assistant/message',data:{message:{content:[null,{type:'reasoning',text:'  '},{type:'reasoning',text:9},
+      {type:'text',text:'visible'},{type:'redacted_thinking',text:'redacted'}],source:{replayState:{text:'opaque'}}},
+      stream:[{type:'reasoning-delta',text:'delta'}]}},
+  ]
+  const read = (offset, source = events) => savedReasoning(source,offset,3072).map(line=>JSON.parse(line).text)
+  assert.deepEqual(read(0),['b','c','d'])
+  assert.deepEqual(read(4),['d'])
+  assert.deepEqual(read(1,events.slice(0,1)),[])
+  assert.deepEqual(read(0,[...events,{type:'user/message',data:{content:[{type:'reasoning',text:'user'}]}}]),[])
+})
+
+test('长思考按字节限制，窗口溢出重试保留工具结果，序号没变时只读取一次快照', async t => {
+  const events = [
+    {seq:5,type:'assistant/message',data:{turn:1,message:{content:[{type:'reasoning',text:'HEAD' + '长文\n"'.repeat(5000) + 'TAIL'}]}}},
+    {seq:6,type:'tool/result',data:{turn:1,message:{isError:true,content:[{type:'text',text:'ERROR_EVIDENCE'}]}}},
+  ]
+  const cap = 200
+  const short = savedReasoning(events,0,cap)
+  assert.equal(short.length,1)
+  assert.ok(Buffer.byteLength(short.join('\n')) <= cap)
+  assert.match(JSON.parse(short[0]).text,/^HEAD[\s\S]+TAIL$/)
+  const inputs = []
+  let reads = 0
+  const agent = {session:{id:'short',get seq(){return events.length},snapshotEvents(){reads++; return events.slice()}},
+    model:{current:()=>({provider:'deepseek',model:'test'})}}
+  const command = petChatCommand({llm:{resolveModelInfo:async()=>({context:{contextWindow:8192}}),
+    async *stream({messages}) {
+      inputs.push(messages.at(-1).content[0].text)
+      if (inputs.length === 1) {
+        yield {type:'finish',reason:{kind:'error',failure:{message:'context length exceeded'}}}
+        return
+      }
+      yield {type:'text-delta',text:'有错误。'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }}},temporaryMemory(t))
+  const result = await command.handler({agent,rawInput:JSON.stringify({mode:'progress',question:'进度？'})})
+  assert.equal(result.kind,'success')
+  assert.equal(result.reasoningCount,1)
+  assert.equal(reads,1)
+  assert.equal(inputs.length,2)
+  for (const input of inputs) assert.match(input,/ERROR_EVIDENCE[\s\S]+HEAD[\s\S]+TAIL/)
+  assert.ok(inputs[1].length < inputs[0].length)
+})
+
+test('小窗口中的长用户目标不会挤掉工具结果或导致看进度失败', async t => {
+  let input
+  const api = petApi({llm:{resolveModelInfo:async()=>({context:{contextWindow:4096}}),
+    async *stream({messages}) {
+      input = messages.at(-1).content[0].text
+      yield {type:'text-delta',text:'构建已失败。'}
+      yield {type:'finish',reason:{kind:'stop'}}
+    }}},temporaryMemory(t),[
+    {type:'user/message',data:{content:[{type:'text',text:'检查项目情况。'.repeat(100)}]}},
+    {type:'assistant/message',data:{turn:1,message:{content:[{type:'reasoning',text:'思路。'.repeat(500)}]}}},
+    {type:'tool/result',data:{turn:1,message:{content:[{type:'text',text:'x'.repeat(1200)+'\n[exit code: 1]'}]}}},
+  ])
+  const result = await api.json({mode:'progress',question:'看看这个项目目前做到了哪里？'})
+  assert.equal(result.kind,'success')
+  assert.equal(result.evidence[0].status,'failed')
+  assert.match(input,/exit code: 1/)
+  assert.equal(result.reasoningCount,1)
+})
 
 test('进度配对并行调用，保留末尾错误，按事件号读取完整原文', async t => {
   const events = []
